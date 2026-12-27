@@ -6,6 +6,7 @@ import re
 import subprocess
 import threading
 import time
+import unicodedata
 from collections import defaultdict
 
 import objc
@@ -47,6 +48,8 @@ JIS_EDITIONS = [('JIS78', JIS0208, ('j78',)),
                 ('JIS90', JIS0208, ('j90', 'j83', 'jx1-2000')),
                 ('JIS2000', JIS0213, ('jx1-2000', 'j90', 'j83')),
                 ('JIS2004', JIS0213, ('jx1-2004', 'jx1-2000', 'j90', 'j83'))]
+JIS_SUFFIXES = {'JIS78': 'jp78', 'JIS83': 'jp83', 'JIS90': 'jp90',
+                'JIS2000': 'jp00', 'JIS2004': 'jp04'}
 
 
 STRINGS = {
@@ -121,30 +124,41 @@ def reference_for_glyph(font, glyph):
     if glyph is None:
         return None, None
     base_name = glyph.name.split('.', 1)[0]
+    suffixed = base_name != glyph.name
     source = glyph
-    if base_name != glyph.name:
+    if suffixed:
         try:
-            source = font.glyphs[base_name] or glyph
+            source = font.glyphs[base_name]
         except KeyError:
-            source = glyph
-    unicode_hex = getattr(source, 'unicode', None) or getattr(glyph, 'unicode', None)
+            source = None
+    # Prefer the base character even when the alternate has a private-use code.
+    unicode_hex = getattr(source, 'unicode', None)
     if unicode_hex:
         try:
             return int(unicode_hex, 16), base_name
         except ValueError:
             pass
-    match = re.fullmatch(r'uni([0-9A-Fa-f]{4})|u([0-9A-Fa-f]{5,6})', base_name)
+    match = re.fullmatch(r'(?:uni|u)([0-9a-f]{4,6})', base_name, re.IGNORECASE)
     if match:
-        return int(match.group(1) or match.group(2), 16), base_name
+        code = int(match.group(1), 16)
+        if code <= 0x10FFFF:
+            return code, base_name
+    if len(base_name) == 1 and unicodedata.name(base_name, '').startswith(
+            ('CJK UNIFIED IDEOGRAPH-', 'CJK COMPATIBILITY IDEOGRAPH-')):
+        return ord(base_name), base_name
+    if suffixed and base_name:
+        info = Glyphs.glyphInfoForName(base_name)
+        unicode_hex = getattr(info, 'unicode', None) or getattr(glyph, 'unicode', None)
+        if unicode_hex:
+            try:
+                return int(unicode_hex, 16), base_name
+            except ValueError:
+                pass
     return None, base_name
 
 
-def variant_glyph_name(base_name, selector):
-    return '%s.uv%03d' % (base_name.split('.', 1)[0], selector - 0xE0100 + 17)
-
-
-def append_variant_to_tab(tab, font, base_name, selector):
-    target = variant_glyph_name(base_name, selector)
+def append_variant_to_tab(tab, font, base_name, suffix):
+    target = '%s.%s' % (base_name.split('.', 1)[0], suffix)
     try:
         glyph = font.glyphs[target]
     except KeyError:
@@ -227,10 +241,10 @@ class HanVariantReference(PalettePlugin):
         try:
             tab = sender.object()
             if not isinstance(tab, GSEditViewController):
-                tab = None
-            layer = tab.activeLayer() if tab else None
-            glyph = layer.parent if layer else None
-            base, base_name = reference_for_glyph(tab.parent, glyph) if tab else (None, None)
+                tab = getattr(Glyphs.font, 'currentTab', None)
+            layer = tab.activeLayer() if tab is not None else None
+            glyph = layer.parent if layer is not None else None
+            base, base_name = reference_for_glyph(tab.parent, glyph) if tab is not None else (None, None)
             width = self.available_width()
             if base != self.current_base or base_name != self.base_name or tab is not self.current_tab:
                 self.current_base = base
@@ -289,13 +303,14 @@ class HanVariantReference(PalettePlugin):
         for selector, collection, identifier in self.ivd.get(base, []):
             name = glyphwiki_name(base, selector=selector)
             if selector not in seen and name in self.images:
-                variants.append(('VS%d' % (selector - 0xE0100 + 17), name, selector))
+                number = selector - 0xE0100 + 17
+                variants.append(('VS%d' % number, name, 'uv%03d' % number))
                 seen.add(selector)
         jis = []
         for label, candidates in jis_candidates(base):
             for name in candidates:
                 if name in self.images:
-                    jis.append((label, name, None))
+                    jis.append((label, name, JIS_SUFFIXES[label]))
                     break
                 if name not in self.missing:
                     # Wait for the preferred glyph rather than flashing the fallback.
@@ -303,7 +318,7 @@ class HanVariantReference(PalettePlugin):
         return regions, jis, variants
 
     @objc.python_method
-    def tile(self, title, image_name, selector, x, y, size):
+    def tile(self, title, image_name, suffix, x, y, size):
         button = NSButton.alloc().initWithFrame_(NSMakeRect(x, y, size, size + 18))
         button.setBordered_(False)
         button.setTitle_(title)
@@ -311,10 +326,10 @@ class HanVariantReference(PalettePlugin):
         button.setImagePosition_(NSImageAbove)
         button.cell().setImageScaling_(NSImageScaleProportionallyUpOrDown)
         button.setImage_(self.images[image_name])
-        button.setTarget_(self)
-        button.setAction_('tileClicked:')
-        button.setTag_(selector if selector is not None else -1)
-        if selector is not None:
+        if suffix is not None:
+            button.setIdentifier_(suffix)
+            button.setTarget_(self)
+            button.setAction_('tileClicked:')
             button.setToolTip_(tr('insert') % title)
         self.content.addSubview_(button)
 
@@ -351,11 +366,11 @@ class HanVariantReference(PalettePlugin):
             y -= 18
             self.label(heading, 8, y, width - 16, bold=True)
             y -= 4
-            for index, (title, name, selector) in enumerate(items):
+            for index, (title, name, suffix) in enumerate(items):
                 row, col = divmod(index, cols)
                 x = 8 + col * (size + gap)
                 tile_y = y - (row + 1) * (tile_height + gap) + gap
-                self.tile(title, name, selector, x, tile_y, size)
+                self.tile(title, name, suffix, x, tile_y, size)
             y -= ((len(items) + cols - 1) // cols) * (tile_height + gap) + 4
         self.scroll.contentView().scrollToPoint_((0, max(0, height - viewport_height)))
         self.scroll.reflectScrolledClipView_(self.scroll.contentView())
@@ -410,22 +425,20 @@ class HanVariantReference(PalettePlugin):
             self.render()
 
     def tileClicked_(self, sender):
-        selector = int(sender.tag())
-        if selector < 0:
-            return
+        suffix = sender.identifier()
         now = time.monotonic()
         previous = self.last_variant_click
         event = NSApp.currentEvent()
         is_double_click = bool(event and event.clickCount() >= 2)
-        if previous and previous[0] == selector and now - previous[1] <= 0.5:
+        if previous and previous[0] == suffix and now - previous[1] <= 0.5:
             is_double_click = True
         if not is_double_click:
-            self.last_variant_click = (selector, now)
+            self.last_variant_click = (suffix, now)
             return
         self.last_variant_click = None
         try:
             if self.current_tab is not None:
-                append_variant_to_tab(self.current_tab, self.current_tab.parent, self.base_name, selector)
+                append_variant_to_tab(self.current_tab, self.current_tab.parent, self.base_name, suffix)
         except Exception as error:
             Glyphs.showNotification(tr('name'), str(error))
 
