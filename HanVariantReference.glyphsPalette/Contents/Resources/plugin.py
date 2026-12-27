@@ -25,6 +25,29 @@ MIN_GRID_SIZE = 40
 MAX_GRID_SIZE = 156
 DEFAULT_GRID_SIZE = 104
 REGIONS = [('JP', 'j'), ('CN', 'g'), ('TW', 't'), ('HK', 'h'), ('KR', 'k')]
+# GlyphWiki names JIS glyphs by edition and row/cell code (j78-3033, jx1-2004-4454)
+# and registers them mostly for kanji whose form changed. Forms carried over
+# unchanged: JIS83 -> JIS90 -> JIS97 -> JIS2000, so an edition without its own glyph
+# falls back to the same form in a neighbouring edition. JIS78 has no fallback.
+# JIS83 swapped these 22 pairs of code points and moved four kanji to row 84, so a
+# JIS78 glyph sits at its partner's current code.
+JIS78_SWAPS = ['鯵鰺', '鴬鶯', '蛎蠣', '撹攪', '竃竈', '潅灌', '諌諫', '頚頸', '砿礦', '蕊蘂', '靭靱',
+               '賎賤', '壷壺', '砺礪', '梼檮', '涛濤', '迩邇', '蝿蠅', '桧檜', '侭儘', '薮藪', '篭籠']
+JIS78_MOVED = ['尭堯', '槙槇', '遥遙', '瑶瑤']
+JIS78_CODE_OF = {}
+for _a, _b in JIS78_SWAPS:
+    JIS78_CODE_OF[_a], JIS78_CODE_OF[_b] = _b, _a
+for _new, _old in JIS78_MOVED:
+    JIS78_CODE_OF[_old], JIS78_CODE_OF[_new] = _new, None
+JIS83_ABSENT = {'凜', '熙'}  # added in JIS90
+JIS0208 = ('euc_jp', 0x30)
+JIS0213 = ('euc_jis_2004', 0x2E)
+JIS_EDITIONS = [('JIS78', JIS0208, ('j78',)),
+                ('JIS83', JIS0208, ('j83', 'j90', 'jx1-2000')),
+                ('JIS90', JIS0208, ('j90', 'j83', 'jx1-2000')),
+                ('JIS2000', JIS0213, ('jx1-2000', 'j90', 'j83')),
+                ('JIS2004', JIS0213, ('jx1-2004', 'jx1-2000', 'j90', 'j83'))]
+
 
 STRINGS = {
     'name': {'en': 'Han Variant Reference', 'ja': '漢字字形リファレンス', 'zh-Hans': '汉字字形参考', 'zh-Hant': '漢字字形參考', 'ko': '한자 자형 참고'},
@@ -60,6 +83,37 @@ def load_ivd():
 def glyphwiki_name(base, selector=None, region=None):
     stem = 'u%x' % base
     return '%s-u%x' % (stem, selector) if selector is not None else '%s-%s' % (stem, region)
+
+
+def jis_code(char, encoding, first_row):
+    """Return the main-plane JIS row/cell code of a kanji, as GlyphWiki spells it."""
+    try:
+        encoded = char.encode(encoding)
+    except (UnicodeEncodeError, ValueError):
+        return None
+    if len(encoded) != 2 or encoded[0] < 0xA1:
+        return None
+    row, cell = encoded[0] & 0x7F, encoded[1] & 0x7F
+    return '%02x%02x' % (row, cell) if row >= first_row else None
+
+
+def jis_candidates(base):
+    """List (label, GlyphWiki names in preference order) for each JIS edition that encodes base."""
+    try:
+        char = chr(base)
+    except (ValueError, OverflowError):
+        return []
+    result = []
+    for label, (encoding, first_row), prefixes in JIS_EDITIONS:
+        source = char
+        if label == 'JIS78':
+            source = JIS78_CODE_OF.get(char, char)
+        if source is None or (label in ('JIS78', 'JIS83') and char in JIS83_ABSENT):
+            continue
+        code = jis_code(source, encoding, first_row)
+        if code:
+            result.append((label, ['%s-%s' % (prefix, code) for prefix in prefixes]))
+    return result
 
 
 def reference_for_glyph(font, glyph):
@@ -123,6 +177,7 @@ class HanVariantReference(PalettePlugin):
         self.images = {}
         self.missing = set()
         self.loading = set()
+        self.current_names = set()
         self.last_width = 0
         self.last_height = 0
         self.last_variant_click = None
@@ -196,10 +251,14 @@ class HanVariantReference(PalettePlugin):
     def request_images(self):
         base = self.current_base
         if base is None:
+            self.current_names = set()
             return
         names = [glyphwiki_name(base, region=region) for _, region in REGIONS]
         names += [glyphwiki_name(base, selector=selector) for selector, _, _ in self.ivd.get(base, [])]
-        for name in set(names):
+        for _, candidates in jis_candidates(base):
+            names += candidates
+        self.current_names = set(names)
+        for name in self.current_names:
             if name not in self.images and name not in self.missing and name not in self.loading:
                 self.loading.add(name)
                 threading.Thread(target=self.fetch_image, args=(name,), daemon=True).start()
@@ -221,7 +280,7 @@ class HanVariantReference(PalettePlugin):
     def visible_items(self):
         base = self.current_base
         if base is None:
-            return [], []
+            return [], [], []
         regions = [(label, glyphwiki_name(base, region=region), None)
                    for label, region in REGIONS
                    if glyphwiki_name(base, region=region) in self.images]
@@ -232,7 +291,16 @@ class HanVariantReference(PalettePlugin):
             if selector not in seen and name in self.images:
                 variants.append(('VS%d' % (selector - 0xE0100 + 17), name, selector))
                 seen.add(selector)
-        return regions, variants
+        jis = []
+        for label, candidates in jis_candidates(base):
+            for name in candidates:
+                if name in self.images:
+                    jis.append((label, name, None))
+                    break
+                if name not in self.missing:
+                    # Wait for the preferred glyph rather than flashing the fallback.
+                    break
+        return regions, jis, variants
 
     @objc.python_method
     def tile(self, title, image_name, selector, x, y, size):
@@ -261,10 +329,12 @@ class HanVariantReference(PalettePlugin):
             image.setSize_((size, size))
         gap = 4 if size < 64 else 6
         cols = max(1, int((width - 16 + gap) // (size + gap)))
-        regions, variants = self.visible_items()
+        regions, jis, variants = self.visible_items()
         sections = []
         if regions:
             sections.append((tr('regional'), regions))
+        if jis:
+            sections.append(('JIS', jis))
         if variants:
             sections.append(('IVD', variants))
         tile_height = size + 18
@@ -326,15 +396,18 @@ class HanVariantReference(PalettePlugin):
         if image:
             image.setSize_((self.size, self.size))
             self.images[name] = image
-            if self.current_base is not None and name.startswith('u%x-' % self.current_base):
+            if name in self.current_names:
                 self.render()
         else:
-            self.missing.add(name)
+            self.image_missing(name)
 
     @objc.python_method
     def image_missing(self, name):
         self.loading.discard(name)
         self.missing.add(name)
+        if name in self.current_names and name.startswith('j'):
+            # A missing preferred JIS glyph can unblock its fallback.
+            self.render()
 
     def tileClicked_(self, sender):
         selector = int(sender.tag())
